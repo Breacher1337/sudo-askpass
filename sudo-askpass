@@ -1,15 +1,223 @@
 #!/bin/sh
-# sudo-askpass — askpass helper for `sudo -A` when no TTY is available
-# (e.g. agentic tool shells). Pops a GUI password dialog and prints the
+# Askpass helper for `sudo -A` when no TTY is available (agent sessions).
+# Pops a GUI password dialog on the user's desktop via yad and prints the
 # entered password to stdout, which sudo reads.
-if command -v yad >/dev/null 2>&1; then
-    exec yad --entry --hide-text --title="sudo authentication" \
-        --text="Password for $USER:" --width=320 --center
-elif command -v zenity >/dev/null 2>&1; then
-    exec zenity --password --title="sudo authentication ($USER)"
-elif command -v kdialog >/dev/null 2>&1; then
-    exec kdialog --password "Password for $USER (sudo)" --title "sudo authentication"
-else
-    echo "sudo-askpass: no GUI prompt tool found (install yad, zenity or kdialog)" >&2
-    exit 1
+#
+# Features:
+#   - Shows WHAT is being authenticated: the command sudo is about to run
+#     (recovered by walking the parent process chain: askpass <- sudo <- shell)
+#     and the user we authenticate as (parsed from SUDO_PROMPT, set by sudo).
+#   - Dialog timeout (default 180s, override with SUDO_ASKPASS_TIMEOUT):
+#     on timeout/cancel, an per-sudo-call "decline" marker is written so sudo's
+#     built-in retry (up to 3 tries) fails fast and silently instead of popping
+#     up to three more dialogs. The agent sees the reason on stderr.
+#   - Audit trail: every prompt and outcome is appended to
+#     $XDG_STATE_HOME/sudo-askpass.log (never the password itself).
+#
+# Dev/testing helpers (no dialog):
+#   sudo-askpass --clean "sudo -A touch /run/x"   print the cleaned command
+#   sudo-askpass --print-cmd                      resolve via process tree
+
+# --- process inspection ------------------------------------------------------
+
+proc_cmdline() {
+  [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
+}
+
+proc_ppid() {
+  awk '/^PPid:/{print $2}' "/proc/$1/status" 2>/dev/null
+}
+
+# --- strip wrapper noise from a command line ---------------------------------
+# Turns:
+#   env SUDO_ASKPASS=/home/me/.local/bin/sudo-askpass sudo -A touch /run/foo
+#   sh -c sudo-gui touch /run/foo
+#   /usr/bin/sudo -u www-data -p '...' ls -l
+# into info about the real command ("touch /run/foo") or "" if nothing is
+# left (e.g. sudo rewrote its argv). Heuristic only; best effort.
+clean_cmdline() {
+  line=$1
+  [ -n "$line" ] || return 0
+  found_wrapper=0
+  set -f
+  # shellcheck disable=SC2086
+  set -- $line
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      SUDO_ASKPASS=*)
+        # our own askpass variable: always wrapper noise
+        shift
+        continue
+        ;;
+    esac
+    base=${1##*/}
+    case "$base" in
+      sudo|sudo-rs|sudo-gui)
+        found_wrapper=1
+        shift
+        # consume sudo's own options (known value-taking ones with value)
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -a|-C|-D|-g|-h|-p|-R|-T|-U|-u) shift; [ $# -gt 0 ] && shift ;;
+            -*)                            shift ;;
+            *)                             break ;;
+          esac
+        done
+        ;;
+      sh|bash|dash|ash|zsh|ksh)
+        found_wrapper=1
+        shift
+        [ "${1:-}" = "-c" ] && shift
+        ;;
+      env)
+        shift
+        ;;
+      *=*)
+        # other env-var assignments only count before the first wrapper layer
+        [ "$found_wrapper" -eq 0 ] || break
+        shift
+        ;;
+      *) break ;;
+    esac
+  done
+  # print whatever is left = the actual command
+  printf '%s' "$*"
+}
+
+# --- walk the parent chain, prefer the first line that yields a command ------
+resolve_cmd() {
+  cmd=""
+  pid=$PPID
+  depth=0
+  while [ -n "$pid" ] && [ "$pid" != "1" ] && [ "$pid" != "0" ] && [ "$depth" -lt 6 ]; do
+    line=$(proc_cmdline "$pid")
+    if [ -n "$line" ]; then
+      cmd=$(clean_cmdline "$line")
+      [ -n "$cmd" ] && break
+    fi
+    pid=$(proc_ppid "$pid")
+    depth=$((depth + 1))
+  done
+  if [ -n "$cmd" ]; then
+    # keep the dialog sane for very long command lines
+    full_len=${#cmd}
+    cmd=$(printf '%s' "$cmd" | cut -c1-200) || cmd=""
+    [ "$full_len" -gt 200 ] 2>/dev/null && cmd="$cmd ..."
+    printf '%s' "$cmd"
+  else
+    return 1
+  fi
+}
+
+# --- who are we authenticating for? ------------------------------------------
+resolve_target_user() {
+  out=$(printf '%s' "${SUDO_PROMPT:-[sudo] password for root: }" \
+    | sed -n 's/^.*password for \([^:]*\):.*/\1/p')
+  printf '%s' "${out:-root}"
+}
+
+# --- pango markup escaping ----------------------------------------------------
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+# --- main ----------------------------------------------------------------------
+
+if [ "${1:-}" = "--clean" ]; then
+  shift
+  clean_cmdline "$*"
+  exit 0
 fi
+
+cmd=$(resolve_cmd) || cmd=""
+[ -n "$cmd" ] || cmd="(unresolved — verify in the terminal/agent that asked)"
+target=$(resolve_target_user)
+
+if [ "${1:-}" = "--print-cmd" ]; then
+  printf '%s\n' "$cmd"
+  exit 0
+fi
+
+# --- audit trail ---------------------------------------------------------------
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}
+log_file="$state_dir/sudo-askpass.log"
+log_event() {
+  mkdir -p "$state_dir" 2>/dev/null
+  printf '%s | %s | %s | %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
+    "${target:-?}" "$1" "$2" >> "$log_file" 2>/dev/null
+  chmod 600 "$log_file" 2>/dev/null
+}
+
+# --- "decline" marker: one per sudo invocation (sudo retries askpass up to 3x) --
+# sudo's PID is the stable key across its retry attempts; TTL guards against
+# PID reuse after the sudo call is over.
+runtime_dir=${XDG_RUNTIME_DIR:-/tmp}
+deny_file="$runtime_dir/.sudo-askpass-deny.$PPID"
+deny_ttl=120
+timeout_secs=${SUDO_ASKPASS_TIMEOUT:-180}
+
+deny_write() {
+  printf '%s\n' "$(date +%s)" > "$deny_file" 2>/dev/null
+}
+
+if [ -f "$deny_file" ]; then
+  ts=$(head -c 24 "$deny_file" 2>/dev/null | tr -dc "0-9")
+  now=$(date +%s)
+  if [ -n "$ts" ] && [ $((now - ts)) -lt "$deny_ttl" ]; then
+    log_event declined "fail-fast: dialog was timed out or rejected earlier for this sudo call"
+    echo "sudo-askpass: password dialog was timed out or rejected earlier — declining this sudo call without another prompt" >&2
+    exit 1
+  fi
+  rm -f "$deny_file"
+fi
+
+# tidy up stale decline markers from earlier sudo calls
+find "$runtime_dir" -maxdepth 1 -name ".sudo-askpass-deny.*" -mmin +5 -delete 2>/dev/null
+
+cmd_s=$(xml_escape "$cmd")
+target_s=$(xml_escape "$target")
+title=$(printf '%s' "$cmd" | cut -c1-32)
+[ "$title" = "$cmd" ] || title="$title ..."
+
+if ! command -v yad >/dev/null 2>&1; then
+  echo "sudo-askpass: yad not found, cannot show GUI password dialog" >&2
+  log_event failed "yad not available"
+  exit 1
+fi
+
+yad --entry --hide-text \
+  --image=dialog-password \
+  --title="sudo: $title" \
+  --text="<big><b>Authentication required</b></big>
+<small>Password for <b>$target_s</b> — dialog auto-closes after ${timeout_secs}s</small>
+
+<tt>$cmd_s</tt>
+
+<small>Verify the command above before entering your password.
+Cancel or ESC to reject this sudo call.</small>" \
+  --entry-label="Password:" \
+  --width=540 --center --fixed \
+  --timeout="$timeout_secs" --timeout-indicator=bottom
+rc=$?
+
+case "$rc" in
+  0)
+    # password accepted by yad; clear any decline marker so a wrong-password
+    # retry from sudo gets a fresh dialog
+    rm -f "$deny_file"
+    log_event granted "$cmd"
+    ;;
+  70)
+    deny_write
+    echo "sudo-askpass: password dialog timed out after ${timeout_secs}s — declining this sudo call, NO further prompts" >&2
+    log_event "prompt timed out" "$cmd"
+    exit 1
+    ;;
+  *)
+    deny_write
+    echo "sudo-askpass: password dialog was cancelled/rejected — declining this sudo call, NO further prompts" >&2
+    log_event "prompt rejected" "$cmd"
+    exit 1
+    ;;
+esac
+exit 0
