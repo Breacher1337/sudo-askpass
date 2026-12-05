@@ -20,7 +20,8 @@ to sudo — the agentic tool never sees it.
 The dialog is not blind. It shows:
 
 - the actual command sudo is about to run, recovered by walking the parent
-  process chain (`askpass <- sudo <- shell/agent`) in `/proc`
+  process chain (`askpass <- sudo <- shell/agent`) in `/proc` — long commands
+  are word-wrapped in the dialog instead of truncated
 - the user the password authenticates for (parsed from `SUDO_PROMPT`, which
   sudo sets)
 
